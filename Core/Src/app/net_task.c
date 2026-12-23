@@ -10,7 +10,42 @@
 #include "app/watchdog.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+/* After a failed refresh try again this soon instead of a full interval. */
+#define RETRY_DELAY_MS 30000U
+
+/* Boil a fetch error down to what fits the status bar. */
+static void report_problem(const char *error)
+{
+  char text[STOCK_PROBLEM_LENGTH];
+  const char *status = strstr(error, "HTTP/1.");
+  if (status != NULL && strlen(status) > 9U)
+  {
+    int code = atoi(status + 9);
+    if (code == 401 || code == 403) snprintf(text, sizeof(text), "token refused");
+    else snprintf(text, sizeof(text), "HTTP %d", code % 1000);
+  }
+  else if (strstr(error, "X509") != NULL || strstr(error, "CA bundle") != NULL)
+  {
+    snprintf(text, sizeof(text), "cert error");
+  }
+  else if (strstr(error, "no network") != NULL)
+  {
+    snprintf(text, sizeof(text), "offline");
+  }
+  else if (strstr(error, "TCP connect") != NULL || strstr(error, "TLS") != NULL ||
+           strstr(error, "timeout") != NULL)
+  {
+    snprintf(text, sizeof(text), "no server");
+  }
+  else
+  {
+    snprintf(text, sizeof(text), "no data");
+  }
+  stock_data_set_problem(text);
+}
 
 static void wait_for_refresh_or_settings(uint32_t delay_ms,
                                          uint32_t settings_seen)
@@ -88,20 +123,25 @@ void StartNetTask(void const *argument)
     {
       symbol_count = settings_get_symbols(symbols);
       settings_seen = settings_generation();
-      stock_data_reset();
-      printf("[stock] symbols updated from web UI\r\n");
+      /* Shares, alerts and the interval also bump the generation; only drop
+       * what is gone so the other rows keep their prices meanwhile. */
+      stock_data_keep(symbols, symbol_count);
+      printf("[stock] settings updated\r\n");
     }
 
     /* One batch request refreshes the whole watchlist (the API's
      * /stocks endpoint); the keep-alive connection makes it a single
      * round-trip. */
-    stock_snapshot_t snapshots[APP_MAX_SYMBOLS];
+    static stock_snapshot_t snapshots[APP_MAX_SYMBOLS];   /* 3 KB: off the stack */
+    bool refreshed = false;
     size_t fetched = 0;
     char error[96];
     printf("[stock] fetching %u symbols...\r\n", (unsigned)symbol_count);
     if (stock_api_fetch_quotes(symbols, symbol_count, snapshots, &fetched,
                                error, sizeof(error)) == 0)
     {
+      refreshed = true;
+      stock_data_set_problem("");
       for (size_t i = 0; i < fetched; ++i)
       {
         char price[20];
@@ -122,7 +162,10 @@ void StartNetTask(void const *argument)
         {
           if (strcmp(symbols[i], snapshots[j].symbol) == 0) found = true;
         }
-        if (!found)
+        /* Keep an earlier price if there is one: the API skipped it once. */
+        static stock_snapshot_t previous;
+        if (!found && !(stock_data_get_symbol(symbols[i], &previous) &&
+                        previous.fresh))
         {
           stock_snapshot_t missing = { 0 };
           snprintf(missing.symbol, sizeof(missing.symbol), "%.11s",
@@ -136,13 +179,16 @@ void StartNetTask(void const *argument)
     else
     {
       printf("[stock] batch fetch failed: %s\r\n", error);
+      report_problem(error);
     }
 
     /* Fetch pending logos (PNG -> SDRAM cache; ui_task displays them).
      * AMD is skipped: the UI always uses the bundled green asset. A
      * pending history request preempts the remaining logos - they will
      * be retried next cycle. */
-    for (size_t i = 0; i < symbol_count; ++i)
+    /* Not after a failed batch: the logos would fail the same way and use up
+     * their few attempts. */
+    for (size_t i = 0; refreshed && i < symbol_count; ++i)
     {
       const char *symbol = symbols[i];
       watchdog_checkin(WATCHDOG_NET);
@@ -167,7 +213,8 @@ void StartNetTask(void const *argument)
       }
     }
 
-    wait_for_refresh_or_settings(settings_get_refresh_seconds() * 1000U,
-                                 settings_seen);
+    uint32_t delay_ms = settings_get_refresh_seconds() * 1000U;
+    if (!refreshed && delay_ms > RETRY_DELAY_MS) delay_ms = RETRY_DELAY_MS;
+    wait_for_refresh_or_settings(delay_ms, settings_seen);
   }
 }

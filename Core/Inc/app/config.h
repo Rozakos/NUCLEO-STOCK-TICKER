@@ -10,7 +10,7 @@
 #include "app/secrets.h"
 
 /* Firmware version reported to the Rozakos Home app (GET /api/device-info). */
-#define APP_FW_VERSION        "1.1.0"
+#define APP_FW_VERSION        "1.2.0"
 
 /* ---- Display (onboard RK043FN48H-CT672B panel) ------------------------- */
 #define LCD_WIDTH             480
@@ -26,9 +26,11 @@
 #define STOCK_DEFAULT_RANGE   "1D"
 
 /* ---- Time display -------------------------------------------------------
- * No RTC/timezone database: chart axis times are epoch + this fixed offset
- * (minutes east of UTC). 180 = EEST (Athens summer time). */
-#define APP_UTC_OFFSET_MINUTES 180
+ * No timezone database: chart axis times are epoch + the standard (winter)
+ * offset, minutes east of UTC, plus an hour while EU summer time is on.
+ * 120 = EET (Athens). Set APP_EU_SUMMER_TIME to 0 outside the EU. */
+#define APP_UTC_OFFSET_MINUTES 120
+#define APP_EU_SUMMER_TIME     1
 
 /* ---- Refresh cadence ---------------------------------------------------- */
 #define STOCK_REFRESH_MS      (60U * 1000U)   /* poll each symbol every 60 s */

@@ -188,3 +188,27 @@ void chart_util_epoch_to_civil(uint32_t epoch, int utc_offset_minutes,
   out->month = (int)m;
   out->day = (int)d;
 }
+
+/* 01:00 UTC on the last Sunday of a 31-day month (March or October). */
+static uint32_t last_sunday(int year, int month)
+{
+  /* days_from_civil for the 31st, same calendar shift as above. Both months
+   * are past February, so the year needs no adjustment. */
+  uint32_t y = (uint32_t)year;
+  uint32_t era = y / 400U;
+  uint32_t yoe = y - era * 400U;
+  uint32_t doy = (153U * (uint32_t)(month - 3) + 2U) / 5U + 30U;
+  uint32_t doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+  uint32_t days = era * 146097U + doe - 719468U;
+  uint32_t weekday = (days + 4U) % 7U;   /* 0 = Sunday; day 0 was a Thursday */
+  return (days - weekday) * 86400U + 3600U;
+}
+
+int chart_util_eu_offset(uint32_t epoch, int standard)
+{
+  chart_civil_t utc;
+  chart_util_epoch_to_civil(epoch, 0, &utc);
+  bool summer = epoch >= last_sunday(utc.year, 3) &&
+                epoch < last_sunday(utc.year, 10);
+  return standard + (summer ? 60 : 0);
+}

@@ -1,5 +1,6 @@
 #include "app/format.h"
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -7,19 +8,22 @@ void format_decimal_2(char *buffer, size_t buffer_size, float value,
                       int include_sign)
 {
   char sign = '\0';
-  if (value < 0.0f)
-  {
-    sign = '-';
-    value = -value;
-  }
-  else if (include_sign)
-  {
-    sign = '+';
-  }
+  bool negative = value < 0.0f;
+  if (negative) value = -value;
+  if (!(value < 4.0e9f)) value = 4.0e9f;   /* NaN and overflow */
 
-  uint32_t scaled = (uint32_t)(value * 100.0f + 0.5f);
-  uint32_t whole = scaled / 100U;
-  uint32_t fraction = scaled % 100U;
+  /* Split before scaling: value * 100 stops fitting 32 bits at 42.9 million,
+   * which a large holding or a high-priced index can reach. */
+  uint32_t whole = (uint32_t)value;
+  uint32_t fraction = (uint32_t)((value - (float)whole) * 100.0f + 0.5f);
+  if (fraction >= 100U)
+  {
+    fraction -= 100U;
+    ++whole;
+  }
+  if (negative && (whole != 0U || fraction != 0U)) sign = '-';   /* no "-0.00" */
+  else if (include_sign) sign = '+';
+
   if (sign != '\0')
   {
     snprintf(buffer, buffer_size, "%c%lu.%02lu", sign,

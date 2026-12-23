@@ -27,4 +27,10 @@ void logo_cache_store(const char *symbol, const uint8_t *png, size_t len);
 /* net_task: record a failed fetch so we don't retry forever. */
 void logo_cache_mark_failed(const char *symbol);
 
+/* ui_task: free the slots of symbols that left the watchlist, except `in_use`
+ * (may be NULL), whose logo is still on screen. Call it only when no list row
+ * shows a cached logo. */
+void logo_cache_keep(char symbols[APP_MAX_SYMBOLS][APP_SYMBOL_LENGTH],
+                     size_t count, const char *in_use);
+
 #endif /* APP_LOGO_CACHE_H */

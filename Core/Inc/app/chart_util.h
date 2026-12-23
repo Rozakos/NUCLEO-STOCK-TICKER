@@ -38,4 +38,8 @@ void chart_util_draw_polyline_fill(lv_layer_t *layer,
 void chart_util_epoch_to_civil(uint32_t epoch, int utc_offset_minutes,
                                chart_civil_t *out);
 
+/* Offset from UTC in minutes at `epoch`: `standard` plus an hour during EU
+ * summer time (last Sunday of March to last Sunday of October, 01:00 UTC). */
+int chart_util_eu_offset(uint32_t epoch, int standard);
+
 #endif /* APP_CHART_UTIL_H */

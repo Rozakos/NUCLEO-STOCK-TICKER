@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "FreeRTOS.h"
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include "task.h"
 
 /* SDRAM pool for raw PNG bytes, just past the LVGL heap+cache (which ends at
@@ -58,6 +59,7 @@ static logo_slot_t *find_or_assign(const char *symbol)
       slots[i].symbol[APP_SYMBOL_LENGTH - 1U] = '\0';
       slots[i].png = (uint8_t *)(LOGO_POOL_ADDR + i * LOGO_SLOT_SIZE);
       slots[i].state = SLOT_EMPTY;
+      slots[i].attempts = 0;
       return &slots[i];
     }
   }
@@ -117,8 +119,37 @@ void logo_cache_store(const char *symbol, const uint8_t *png, size_t len)
   slot->dsc.data_size = len;
 
   taskENTER_CRITICAL();
-  slot->state = SLOT_READY;
+  /* The symbol may have been deleted while we copied. */
+  if (strcmp(slot->symbol, symbol) == 0) slot->state = SLOT_READY;
   taskEXIT_CRITICAL();
+}
+
+void logo_cache_keep(char symbols[APP_MAX_SYMBOLS][APP_SYMBOL_LENGTH],
+                     size_t count, const char *in_use)
+{
+  for (size_t i = 0; i < APP_MAX_SYMBOLS; ++i)
+  {
+    bool drop = false;
+    taskENTER_CRITICAL();
+    if (slots[i].symbol[0] != '\0' &&
+        (in_use == NULL || strcmp(slots[i].symbol, in_use) != 0))
+    {
+      drop = true;
+      for (size_t j = 0; j < count; ++j)
+      {
+        if (strcmp(slots[i].symbol, symbols[j]) == 0) drop = false;
+      }
+      if (drop)
+      {
+        slots[i].state = SLOT_EMPTY;
+        slots[i].symbol[0] = '\0';
+      }
+    }
+    taskEXIT_CRITICAL();
+    /* LVGL keeps the decoded picture under the descriptor's address, which
+     * the next symbol in this slot will reuse. */
+    if (drop) lv_image_cache_drop(&slots[i].dsc);
+  }
 }
 
 void logo_cache_mark_failed(const char *symbol)

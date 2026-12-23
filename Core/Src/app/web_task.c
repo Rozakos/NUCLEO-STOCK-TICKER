@@ -28,6 +28,9 @@
 
 /* How long a connected browser may dawdle mid-request before we give up. */
 #define WEB_CLIENT_TIMEOUT_MS 5000U
+/* Browsers open spare connections and send nothing on them. We serve one
+ * client at a time, so do not let those hold up the real request. */
+#define WEB_FIRST_BYTE_TIMEOUT_MS 1500U
 
 static size_t append(char *buffer, size_t used, const char *text)
 {
@@ -241,17 +244,22 @@ static int receive_request(net_conn_t *client, char *request, size_t capacity)
     if (received <= 0) break;
     used += (size_t)received;
     request[used] = '\0';
+    client->timeout_ms = WEB_CLIENT_TIMEOUT_MS;
 
     char *body = strstr(request, "\r\n\r\n");
     if (body != NULL)
     {
       if (expected == 0U)
       {
-        char *length = strstr(request, "Content-Length:");
         expected = (size_t)(body + 4 - request);
-        if (length != NULL)
+        for (char *line = strstr(request, "\r\n"); line != NULL && line < body;
+             line = strstr(line + 2, "\r\n"))
         {
-          expected += (size_t)strtoul(length + 15, NULL, 10);
+          if (strncasecmp(line + 2, "Content-Length:", 15) == 0)
+          {
+            expected += (size_t)strtoul(line + 17, NULL, 10);
+            break;
+          }
         }
       }
       if (used >= expected) break;
@@ -490,6 +498,18 @@ static void handle_client(net_conn_t *client)
     }
   }
 
+  if (strncmp(request, "POST ", 5) == 0)
+  {
+    /* Send the browser back to the page. Answering the POST with the page
+     * itself made a plain refresh repeat it, and repeating "delete row 2"
+     * removed the next symbol as well. */
+    static const char done[] =
+        "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\n"
+        "Connection: close\r\n\r\n";
+    send_all(client, done, sizeof(done) - 1U);
+    return;
+  }
+
   size_t body_length = append_symbols_page(WEB_BUFFER_ADDR);
   char header[180];
   int header_length = snprintf(header, sizeof(header),
@@ -550,7 +570,7 @@ void StartWebTask(void const *argument)
     net_conn_t client;
     if (net_server_accept(&server, &client, 1000U) == 0)
     {
-      client.timeout_ms = WEB_CLIENT_TIMEOUT_MS;
+      client.timeout_ms = WEB_FIRST_BYTE_TIMEOUT_MS;
       handle_client(&client);
       net_conn_close(&client);
     }
