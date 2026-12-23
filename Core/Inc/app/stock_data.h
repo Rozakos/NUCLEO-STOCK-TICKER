@@ -49,4 +49,16 @@ bool stock_data_get(stock_snapshot_t *snapshot);
 bool stock_data_get_symbol(const char *symbol, stock_snapshot_t *snapshot);
 size_t stock_data_get_all(stock_snapshot_t snapshots[APP_MAX_SYMBOLS]);
 
+/* Drop quotes of symbols that left the watchlist, keep the rest. */
+void stock_data_keep(char symbols[APP_MAX_SYMBOLS][APP_SYMBOL_LENGTH],
+                     size_t count);
+
+/* Changes whenever a quote is stored or dropped, so the UI redraws only then. */
+uint32_t stock_data_revision(void);
+
+/* Why quotes are not arriving, a few words for the status bar; "" = fine. */
+#define STOCK_PROBLEM_LENGTH 20U
+void stock_data_set_problem(const char *text);
+void stock_data_get_problem(char out[STOCK_PROBLEM_LENGTH]);
+
 #endif /* APP_STOCK_DATA_H */

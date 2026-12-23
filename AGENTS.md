@@ -104,7 +104,7 @@ Porting [Rozakos/CYD-Stock-Ticker](https://github.com/Rozakos/CYD-Stock-Ticker) 
       bare disc, day palette) / AFTER HOURS / MARKET CLOSED (moon, night palette) —
       and the right status-bar slot shows portfolio total + day P/L vs prev close
       (green/red, ext-aware) instead of the old uptime counter, with an amber
-      "stale Ns" takeover when no refresh lands for 2 intervals + 5 s.
+      "stale Nm: reason" takeover when no refresh lands for 2 intervals + 5 s.
       Verified live during the open session (`[ui] session: MARKET OPEN`).
 - [x] **Settings persistence without SD (2026-07-08)**: flash sector 7 blob
       (`0x080C0000`, magic+checksum, skip-if-unchanged) as fallback when SD is absent;
@@ -363,6 +363,37 @@ and Bluetooth), FatFs is reentrant but `HAL_FLASH_*` is not.
 
 ## 10. Session log
 
+- **2026-12-23 — Claude (Opus 5.6, Claude Code):** Full review, fw 1.2.0. **Built, not
+  flashed** (gcc 14.2 reproduction of the Debug config: 727/727 files, links, 731 KB of
+  the 768 KB cap). Clock and number formatting were tested on a PC; nothing else has run.
+  **A board on firmware older than 2026-10-11 shows no prices since 2026-12-21**: it pins
+  the WE1 intermediate and rozakos.eu now uses WE6. Flash this build.
+  (1) **Socket timeouts were never on.** `LWIP_SO_RCVTIMEO` defaults to 0 and CubeMX does
+  not list it, so every `setsockopt(SO_RCVTIMEO)` failed silently. Over Ethernet `recv()`
+  waited forever (→ NET watchdog reset) and `accept()` only returned for a visitor, so the
+  web task's deferred settings save did not run until someone opened the page. Now in
+  `lwipopts.h` USER CODE, with `LWIP_SO_SNDTIMEO` and `TCP_SYNMAXRTX 3` (the default waits
+  3+ minutes on a dead route). TLS handshake capped at 30 s.
+  (2) **Web admin**: POSTs answer 303 to `/`. Before, refreshing after a delete deleted
+  the next symbol too. Idle browser pre-connections are dropped after 1.5 s.
+  (3) **Failures**: retry after 30 s, status bar says why (`cert error`, `token refused`,
+  `no server`, …), changing shares/alerts no longer blanks the prices, a symbol missing
+  from one batch keeps its last price, the RNG recovers from a seed error.
+  (4) **Screen**: rows redraw only on new quotes (`stock_data_revision()`), not twice a
+  second; use `set_text()`/`set_text_color()` for anything refreshed on a timer. Axis steps
+  for prices above 25k; 1D points are placed by time, so they match the dividers; a chart
+  that failed to load retries by itself; EU summer time (`chart_util_eu_offset()`), the
+  fixed +180 was an hour off all winter.
+  (5) **Logos**: `logo_cache_keep()` frees slots of removed symbols; after 8 different
+  symbols no new logo ever loaded until a reboot.
+  (6) **ESP-01**: a module that restarts by itself is configured again (`ready` URC), its
+  messages are read while Ethernet is active, a failed connect no longer retries on every
+  link id (up to 75 s with the channel locked).
+  (7) Touch restarts I2C3 after 10 failed reads; an empty SD config no longer hides the
+  copy in flash; `format_decimal_2` no longer overflows at $42.9M.
+  **To check on hardware:** prices load, a settings change survives a power cut without
+  opening the page again, unplug the cable for a few minutes (no reset, prices return),
+  1D chart, Bluetooth console, ESP-01 failover.
 - **2026-10-11 — Claude (Opus 5.5, Claude Code):** Review fixes, **built but not
   flashed** (arm-none-eabi-gcc 14.2 reproduction of the Debug config: 726/726 files,
   links, 724 KB of the 768 KB flash cap).

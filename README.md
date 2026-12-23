@@ -29,7 +29,7 @@ display, **Ethernet + WiFi** networking and a **Bluetooth** console.
   MARKET OPEN / AFTER HOURS / MARKET CLOSED — with an amber sun while open and a
   crescent moon otherwise. The right side shows the portfolio total with day P/L
   (`$12,345 ▲ 1.23%`, green/red, extended-hours aware) and flips to an amber
-  `stale Ns` warning if quote refreshes stop landing.
+  `stale 5m: no server` style warning if quote refreshes stop landing.
 - **Detail screen** per symbol: smoothed gradient chart with price/date ticks,
   1D/1W/1M/6M/1Y/5Y/Max ranges, progressive 1D session chart, silent auto-refresh
   each interval. 1D change/color is anchored to the previous close (not the open).

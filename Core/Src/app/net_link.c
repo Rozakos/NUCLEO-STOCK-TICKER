@@ -401,6 +401,7 @@ static void StartLinkTask(void const *argument)
   uint32_t backoff_ms = 5000U;
   for (;;)
   {
+    esp01_poll();
     if (!esp01_is_connected())
     {
       /* Keep WiFi warm even while Ethernet is carrying traffic, so an

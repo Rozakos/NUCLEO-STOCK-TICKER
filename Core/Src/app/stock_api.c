@@ -54,6 +54,14 @@ static int hardware_entropy(void *context, unsigned char *output, size_t len,
     uint32_t deadline = HAL_GetTick() + 100U;
     while ((RNG->SR & RNG_SR_DRDY) == 0U)
     {
+      /* A seed or clock error stops the generator for good until it is
+       * restarted (RM0385 "Error management"). */
+      if ((RNG->SR & (RNG_SR_SEIS | RNG_SR_CEIS)) != 0U)
+      {
+        RNG->SR = 0U;
+        RNG->CR &= ~RNG_CR_RNGEN;
+        RNG->CR |= RNG_CR_RNGEN;
+      }
       if ((int32_t)(HAL_GetTick() - deadline) >= 0)
       {
         return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
@@ -145,6 +153,7 @@ static bool tls_session_valid;
 static net_conn_t tls_conn = { .kind = NET_LINK_NONE, .id = -1 };
 
 #define HTTP_RESPONSE_TIMEOUT_MS 20000U
+#define TLS_HANDSHAKE_TIMEOUT_MS 30000U
 
 static void tls_disconnect(void)
 {
@@ -262,6 +271,16 @@ static int tls_connect(char *error, size_t error_size)
     {
       format_tls_error(error, error_size, "TLS handshake", ret);
       net_conn_close(&tls_conn);
+      tls_session_valid = false;   /* next try is a full handshake */
+      return -1;
+    }
+    /* A server that accepts the connection and then stays silent would keep
+     * us here until the watchdog resets the board. */
+    if (HAL_GetTick() - handshake_start > TLS_HANDSHAKE_TIMEOUT_MS)
+    {
+      snprintf(error, error_size, "TLS handshake: timeout");
+      net_conn_close(&tls_conn);
+      tls_session_valid = false;
       return -1;
     }
   }

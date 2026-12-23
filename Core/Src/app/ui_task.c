@@ -76,6 +76,7 @@ typedef struct
 
 static market_row_t rows[APP_MAX_SYMBOLS];
 static size_t row_count;
+static bool rows_dirty;     /* rows were rebuilt and hold no prices yet */
 static bool list_compact;   /* true when the list shows two columns */
 static uint32_t settings_seen;
 static lv_obj_t *list;
@@ -147,6 +148,7 @@ static lv_color_t detail_line_color;
  * fetch re-renders in place (no blank/spinner) and swallows errors. */
 static bool detail_refresh_silent;          /* in-flight request is a refresh */
 static uint32_t detail_request_tick;        /* when the last request was made */
+static history_snapshot_t detail_history;   /* the window on the chart */
 
 /* Geometry handed to the gradient area-fill draw callback (chart-local). */
 static int detail_fill_n;
@@ -187,13 +189,39 @@ static const char *month_names[12] = {
 };
 /* Y-axis tick steps; pick the smallest giving <= 5 intervals. */
 static const float y_steps[] = {
-  0.1f, 0.2f, 0.5f, 1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000, 5000
+  0.01f, 0.02f, 0.05f, 0.1f, 0.2f, 0.5f, 1, 2, 5, 10, 20, 25, 50, 100, 200,
+  500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000   /* BTC, BRK-A */
 };
 
 static void update_detail(void);
 static void create_detail_screen(const char *symbol);
 static void spark_area_fill(lv_event_t *event);
 static void render_history(const history_snapshot_t *history);
+
+/* LVGL redraws an object whenever a label or style is set, even to the value it
+ * already has. The status refresh runs twice a second, so compare first. */
+static void set_text(lv_obj_t *label, const char *text)
+{
+  if (strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+}
+
+static void set_text_color(lv_obj_t *obj, lv_color_t color)
+{
+  if (!lv_color_eq(lv_obj_get_style_text_color(obj, LV_PART_MAIN), color))
+  {
+    lv_obj_set_style_text_color(obj, color, 0);
+  }
+}
+
+static int local_offset(uint32_t epoch)
+{
+#if APP_EU_SUMMER_TIME
+  return chart_util_eu_offset(epoch, APP_UTC_OFFSET_MINUTES);
+#else
+  (void)epoch;
+  return APP_UTC_OFFSET_MINUTES;
+#endif
+}
 
 static void row_clicked(lv_event_t *event)
 {
@@ -286,12 +314,11 @@ static void day_view_selected(lv_event_t *event)
   detail_day_view = view;
 
   /* Re-render the already-fetched 1d snapshot; no network round-trip. */
-  history_snapshot_t history;
-  if (history_data_get(&history) && history.fresh && !history.error &&
-      strcmp(history.symbol, detail_symbol) == 0 &&
-      strcmp(history.range, "1d") == 0)
+  if (detail_window_rendered &&
+      strcmp(detail_history.symbol, detail_symbol) == 0 &&
+      strcmp(detail_history.range, "1d") == 0)
   {
-    render_history(&history);
+    render_history(&detail_history);
   }
 }
 
@@ -548,7 +575,9 @@ static void rebuild_rows(void)
   list_compact = compact;
 
   lv_obj_clean(list);
+  logo_cache_keep(symbols, count, detail_screen != NULL ? detail_symbol : NULL);
   row_count = count;
+  rows_dirty = true;
 
   /* Rows are positioned manually and stretched so every count fills the
    * full list height - no dead space and nothing to scroll or pan.
@@ -703,33 +732,11 @@ static void apply_market_theme(stock_session_t session)
   }
 }
 
-static void update_rows(void)
+/* Swap placeholder badges for the real logos as they are fetched. */
+static void update_logos(void)
 {
-  stock_snapshot_t stocks[APP_MAX_SYMBOLS];
-  size_t stock_count = stock_data_get_all(stocks);
-  float shares[APP_MAX_SYMBOLS];
-  settings_get_shares(shares);
-  float portfolio_total = 0.0f;
-  float portfolio_prev = 0.0f;   /* holdings valued at previous close */
-  bool portfolio_any = false;
-
-  /* Session comes from the first symbol that reported one; the watchlist
-   * is US equities, so one symbol speaks for all. */
-  stock_session_t session = STOCK_SESSION_UNKNOWN;
-  for (size_t i = 0; i < stock_count; ++i)
-  {
-    if (!stocks[i].fresh || stocks[i].session == STOCK_SESSION_UNKNOWN)
-    {
-      continue;
-    }
-    session = stocks[i].session;
-    break;
-  }
-  apply_market_theme(session);
-
   for (size_t row = 0; row < row_count; ++row)
   {
-    /* Swap the placeholder badge for the real logo once it has been fetched. */
     if (!rows[row].logo_applied)
     {
       const lv_image_dsc_t *api_logo = logo_cache_lookup(rows[row].symbol);
@@ -748,7 +755,54 @@ static void update_rows(void)
         printf("[ui] logo applied: %s\r\n", rows[row].symbol);
       }
     }
+  }
+}
 
+/* Holdings at the shown prices and at the previous close, from update_rows(). */
+static float portfolio_total;
+static float portfolio_prev;
+static bool portfolio_any;
+static bool quotes_any;
+static uint32_t quotes_newest_ms;
+
+/* Put new quotes and logos on the rows. Runs only when there are some. */
+static void update_rows(void)
+{
+  static stock_snapshot_t stocks[APP_MAX_SYMBOLS];   /* 3 KB: off the stack */
+  size_t stock_count = stock_data_get_all(stocks);
+  float shares[APP_MAX_SYMBOLS];
+  settings_get_shares(shares);
+  portfolio_total = 0.0f;
+  portfolio_prev = 0.0f;
+  portfolio_any = false;
+  quotes_any = false;
+  quotes_newest_ms = 0;
+  for (size_t i = 0; i < stock_count; ++i)
+  {
+    if (!stocks[i].fresh) continue;
+    if (!quotes_any || (int32_t)(stocks[i].updated_ms - quotes_newest_ms) > 0)
+    {
+      quotes_newest_ms = stocks[i].updated_ms;
+    }
+    quotes_any = true;
+  }
+
+  /* Session comes from the first symbol that reported one; the watchlist
+   * is US equities, so one symbol speaks for all. */
+  stock_session_t session = STOCK_SESSION_UNKNOWN;
+  for (size_t i = 0; i < stock_count; ++i)
+  {
+    if (!stocks[i].fresh || stocks[i].session == STOCK_SESSION_UNKNOWN)
+    {
+      continue;
+    }
+    session = stocks[i].session;
+    break;
+  }
+  apply_market_theme(session);
+
+  for (size_t row = 0; row < row_count; ++row)
+  {
     const stock_snapshot_t *snapshot = NULL;
     for (size_t i = 0; i < stock_count; ++i)
     {
@@ -791,80 +845,89 @@ static void update_rows(void)
     lv_obj_set_style_text_color(rows[row].change, accent, 0);
     update_spark(&rows[row], snapshot, accent);
   }
+}
 
+/* Link icons and the right side of the status bar; checked twice a second. */
+static void update_status(void)
+{
+  static int shown_link = -1;
   /* Whichever link is carrying traffic lights up; the other dims. With
    * nothing up the wired icon goes red - that is the one the user can act
    * on by checking the cable. */
   net_link_kind_t link_kind = net_link_active();
-  lv_color_t active_color = lv_color_hex(0x4ADE80);
-  lv_color_t idle_color = lv_color_hex(0x475569);
-  lv_color_t down_color = lv_color_hex(0xF87171);
-
-  lv_color_t eth_color = (link_kind == NET_LINK_ETH)  ? active_color
-                       : (link_kind == NET_LINK_NONE) ? down_color
-                                                      : idle_color;
-  lv_color_t wifi_color = (link_kind == NET_LINK_WIFI) ? active_color
-                                                       : idle_color;
-
-  lv_label_set_text(link_label,
-                    link_kind == NET_LINK_ETH  ? "Ethernet" :
-                    link_kind == NET_LINK_WIFI ? "WiFi" : "Offline");
-  lv_obj_set_style_text_color(link_label,
-                              link_kind == NET_LINK_NONE ? down_color
-                                                         : active_color, 0);
-  lv_obj_set_style_text_color(wifi_label, wifi_color, 0);
-  lv_obj_set_style_border_color(eth_icon, eth_color, 0);
-  for (uint32_t child = 0; child < lv_obj_get_child_count(eth_icon); ++child)
+  if ((int)link_kind != shown_link)
   {
-    lv_obj_set_style_bg_color(lv_obj_get_child(eth_icon, (int32_t)child),
-                              eth_color, 0);
-  }
+    shown_link = (int)link_kind;
+    lv_color_t active_color = lv_color_hex(0x4ADE80);
+    lv_color_t idle_color = lv_color_hex(0x475569);
+    lv_color_t down_color = lv_color_hex(0xF87171);
 
-  /* Right side of the bar: portfolio total + day P/L. When refreshes stop
-   * landing (2 intervals + slack) an amber stale warning takes the slot;
-   * before the first quote the label keeps its "starting..." text. */
-  uint32_t newest_ms = 0;
-  bool any_fresh = false;
-  for (size_t i = 0; i < stock_count; ++i)
-  {
-    if (!stocks[i].fresh) continue;
-    any_fresh = true;
-    if (stocks[i].updated_ms > newest_ms) newest_ms = stocks[i].updated_ms;
-  }
-  if (any_fresh)
-  {
-    char updated[40];
-    uint32_t age = HAL_GetTick() - newest_ms;
-    if (age > settings_get_refresh_seconds() * 2000U + 5000U)
+    lv_color_t eth_color = (link_kind == NET_LINK_ETH)  ? active_color
+                         : (link_kind == NET_LINK_NONE) ? down_color
+                                                        : idle_color;
+    lv_label_set_text(link_label,
+                      link_kind == NET_LINK_ETH  ? "Ethernet" :
+                      link_kind == NET_LINK_WIFI ? "WiFi" : "Offline");
+    lv_obj_set_style_text_color(link_label,
+                                link_kind == NET_LINK_NONE ? down_color
+                                                           : active_color, 0);
+    lv_obj_set_style_text_color(wifi_label, link_kind == NET_LINK_WIFI
+                                                ? active_color : idle_color, 0);
+    lv_obj_set_style_border_color(eth_icon, eth_color, 0);
+    for (uint32_t child = 0; child < lv_obj_get_child_count(eth_icon); ++child)
     {
-      snprintf(updated, sizeof(updated), "stale %lus",
-               (unsigned long)(age / 1000U));
-      lv_label_set_text(updated_label, updated);
-      lv_obj_set_style_text_color(updated_label, lv_color_hex(0xFBBF24), 0);
-    }
-    else if (portfolio_any && portfolio_prev > 0.0f)
-    {
-      float day_pl = (portfolio_total - portfolio_prev) / portfolio_prev
-                     * 100.0f;
-      char pct[16];
-      format_decimal_2(pct, sizeof(pct), day_pl >= 0.0f ? day_pl : -day_pl,
-                       0);
-      /* Whole dollars keep the status bar narrow even for large totals. */
-      snprintf(updated, sizeof(updated), "$%lu %s%s%%",
-               (unsigned long)(portfolio_total + 0.5f),
-               day_pl >= 0.0f ? LV_SYMBOL_UP : LV_SYMBOL_DOWN, pct);
-      lv_label_set_text(updated_label, updated);
-      lv_obj_set_style_text_color(updated_label,
-                                  day_pl >= 0.0f ? lv_color_hex(0x4ADE80)
-                                                 : lv_color_hex(0xF87171),
-                                  0);
-    }
-    else
-    {
-      lv_label_set_text(updated_label, "");
+      lv_obj_set_style_bg_color(lv_obj_get_child(eth_icon, (int32_t)child),
+                                eth_color, 0);
     }
   }
-  update_detail();
+
+  /* Portfolio total + day P/L. When refreshes stop landing (2 intervals +
+   * slack) an amber stale warning takes the slot; with no quote at all it
+   * says why, or "starting..." while the first try is still running. */
+  char updated[40];
+  const lv_color_t amber = lv_color_hex(0xFBBF24);
+  char problem[STOCK_PROBLEM_LENGTH];
+  stock_data_get_problem(problem);
+  if (!quotes_any)
+  {
+    set_text(updated_label, problem[0] != '\0' ? problem : "starting...");
+    set_text_color(updated_label, problem[0] != '\0' ? amber
+                                                     : lv_color_hex(0x8A98AD));
+    return;
+  }
+
+  uint32_t age = HAL_GetTick() - quotes_newest_ms;
+  if (age > settings_get_refresh_seconds() * 2000U + 5000U)
+  {
+    /* Minutes are enough; a ticking seconds counter redraws for nothing. */
+    if (age < 60000U) snprintf(updated, sizeof(updated), "stale");
+    else snprintf(updated, sizeof(updated), "stale %lum",
+                  (unsigned long)(age / 60000U));
+    if (problem[0] != '\0')
+    {
+      size_t used = strlen(updated);
+      snprintf(updated + used, sizeof(updated) - used, ": %s", problem);
+    }
+    set_text(updated_label, updated);
+    set_text_color(updated_label, amber);
+  }
+  else if (portfolio_any && portfolio_prev > 0.0f)
+  {
+    float day_pl = (portfolio_total - portfolio_prev) / portfolio_prev * 100.0f;
+    char pct[16];
+    format_decimal_2(pct, sizeof(pct), day_pl >= 0.0f ? day_pl : -day_pl, 0);
+    /* Whole dollars keep the status bar narrow even for large totals. */
+    snprintf(updated, sizeof(updated), "$%lu %s%s%%",
+             (unsigned long)(portfolio_total + 0.5f),
+             day_pl >= 0.0f ? LV_SYMBOL_UP : LV_SYMBOL_DOWN, pct);
+    set_text(updated_label, updated);
+    set_text_color(updated_label, day_pl >= 0.0f ? lv_color_hex(0x4ADE80)
+                                                 : lv_color_hex(0xF87171));
+  }
+  else
+  {
+    set_text(updated_label, "");
+  }
 }
 
 /* Gradient under the curve. Drawn on LV_EVENT_DRAW_MAIN_BEGIN so the
@@ -1097,11 +1160,32 @@ static void render_history(const history_snapshot_t *history)
     if (active_n < 2) active_n = 2;
     if (active_n > total_slots) active_n = total_slots;
 
-    /* Resample the dense smoothed curve into the elapsed slots. */
+    /* Resample the smoothed curve into the elapsed slots by time, so moves sit
+     * under the right hour and match the open/close dividers. Thin pre-market
+     * trading leaves gaps; spreading points evenly shifted everything after
+     * them. Without usable timestamps fall back to even spacing. */
+    bool timed = last_ts > first_ts && first_ts != 0U && last_ts > axis_open;
+    for (size_t i = 1; timed && i < n; ++i)
+    {
+      if (stamps[i] < stamps[i - 1U]) timed = false;
+    }
+    size_t seg = 0;
     for (int i = 0; i < active_n; ++i)
     {
-      float pos = (active_n > 1)
-          ? (float)i / (float)(active_n - 1) * (float)(out_n - 1) : 0.0f;
+      float pos = (float)i / (float)(active_n - 1) * (float)(out_n - 1);
+      if (timed)
+      {
+        uint32_t at = axis_open + (uint32_t)(((uint64_t)(last_ts - axis_open) *
+                                              (uint32_t)i) /
+                                             (uint32_t)(active_n - 1));
+        if (at < first_ts) at = first_ts;   /* before the first trade: flat */
+        while (seg + 2U < n && stamps[seg + 1U] <= at) ++seg;
+        uint32_t gap = stamps[seg + 1U] - stamps[seg];
+        float part = gap > 0U ? (float)(at - stamps[seg]) / (float)gap : 0.0f;
+        if (part > 1.0f) part = 1.0f;
+        pos = ((float)seg + part) * (float)DETAIL_CR_FACTOR;
+        if (pos > (float)(out_n - 1)) pos = (float)(out_n - 1);
+      }
       int i0 = (int)pos;
       int i1 = (i0 + 1 < out_n) ? i0 + 1 : i0;
       float fr = pos - (float)i0;
@@ -1237,7 +1321,7 @@ static void render_history(const history_snapshot_t *history)
     for (int k = 0; k < DETAIL_X_TICKS; ++k)
     {
       chart_civil_t civil;
-      chart_util_epoch_to_civil(tick_t[k], APP_UTC_OFFSET_MINUTES, &civil);
+      chart_util_epoch_to_civil(tick_t[k], local_offset(tick_t[k]), &civil);
       snprintf(text, sizeof(text), "%02d:%02d", civil.hour, civil.minute);
       lv_label_set_text(detail_x_labels[k], text);
     }
@@ -1261,7 +1345,7 @@ static void render_history(const history_snapshot_t *history)
         continue;
       }
       chart_civil_t civil;
-      chart_util_epoch_to_civil(t, APP_UTC_OFFSET_MINUTES, &civil);
+      chart_util_epoch_to_civil(t, local_offset(t), &civil);
       if (span_days > 730)
       {
         snprintf(text, sizeof(text), "%d", civil.year);
@@ -1322,19 +1406,14 @@ static void update_detail(void)
 
   /* Live quote keeps the header price fresh; the day-change % shows only
    * until a history window renders (then the window % owns the label). */
-  stock_snapshot_t stocks[APP_MAX_SYMBOLS];
-  size_t stock_count = stock_data_get_all(stocks);
-  for (size_t i = 0; i < stock_count; ++i)
+  static stock_snapshot_t live;
+  if (stock_data_get_symbol(detail_symbol, &live) && live.fresh)
   {
-    if (!stocks[i].fresh || strcmp(stocks[i].symbol, detail_symbol) != 0)
-    {
-      continue;
-    }
-    bool extended = stocks[i].ext_state != STOCK_EXT_NONE;
-    float live_price = extended ? stocks[i].ext_price : stocks[i].last;
+    bool extended = live.ext_state != STOCK_EXT_NONE;
+    float live_price = extended ? live.ext_price : live.last;
     char price[20];
     format_decimal_2(price, sizeof(price), live_price, 0);
-    lv_label_set_text(detail_price, price);
+    set_text(detail_price, price);
 
     /* Holdings line tracks the live quote. */
     char symbols[APP_MAX_SYMBOLS][APP_SYMBOL_LENGTH];
@@ -1358,33 +1437,31 @@ static void update_detail(void)
                        quantity * live_price, 0);
       snprintf(holdings, sizeof(holdings), "%s sh = $%s", quantity_text,
                value_text);
-      lv_label_set_text(detail_holdings, holdings);
+      set_text(detail_holdings, holdings);
     }
     else
     {
-      lv_label_set_text(detail_holdings, "");
+      set_text(detail_holdings, "");
     }
 
     if (!detail_window_rendered)
     {
-      float live_pct = extended ? stocks[i].ext_change_pct
-                                : stocks[i].change_pct;
+      float live_pct = extended ? live.ext_change_pct : live.change_pct;
       char pct[20], text[32];
       format_decimal_2(pct, sizeof(pct), live_pct, 1);
       snprintf(text, sizeof(text), "%s %s%%",
                live_pct >= 0.0f ? LV_SYMBOL_UP : LV_SYMBOL_DOWN, pct);
-      lv_label_set_text(detail_change, text);
-      lv_obj_set_style_text_color(detail_change,
-                                  live_pct >= 0.0f
-                                      ? lv_color_hex(0x4ADE80)
-                                      : lv_color_hex(0xF87171), 0);
+      set_text(detail_change, text);
+      set_text_color(detail_change, live_pct >= 0.0f ? lv_color_hex(0x4ADE80)
+                                                     : lv_color_hex(0xF87171));
     }
-    break;
   }
 
   /* Window on screen and no fetch in flight: silently re-request it once
-   * per refresh interval so the chart tracks the live session. */
-  if (detail_window_rendered &&
+   * per refresh interval so the chart tracks the live session. The same goes
+   * for a failed first fetch, so the chart appears once the server is back. */
+  if ((detail_window_rendered ||
+       !lv_obj_has_flag(detail_error_label, LV_OBJ_FLAG_HIDDEN)) &&
       detail_done_generation == detail_history_generation &&
       HAL_GetTick() - detail_request_tick >=
           settings_get_refresh_seconds() * 1000U)
@@ -1395,7 +1472,7 @@ static void update_detail(void)
         history_data_request(detail_symbol, range_api[detail_range_displayed]);
   }
 
-  history_snapshot_t history;
+  static history_snapshot_t history;
   if (!history_data_get(&history)) return;
   if (history.generation != detail_history_generation) return;
   if (strcmp(history.symbol, detail_symbol) != 0) return;
@@ -1424,7 +1501,8 @@ static void update_detail(void)
   if (!history.fresh) return;
 
   detail_done_generation = history.generation;
-  render_history(&history);
+  detail_history = history;
+  render_history(&detail_history);
   printf("[ui] %s %s rendered: %u points\r\n", history.symbol, history.range,
          (unsigned)history.point_count);
 }
@@ -1866,13 +1944,23 @@ void StartUiTask(void const *argument)
   printf("[display] CYD-style markets list active\r\n");
 
   uint32_t last_update = 0;
+  uint32_t seen_revision = 0;
   for (;;)
   {
     watchdog_checkin(WATCHDOG_UI);
     if (settings_generation() != settings_seen) rebuild_rows();
     if (HAL_GetTick() - last_update >= 500U)
     {
-      update_rows();
+      uint32_t revision = stock_data_revision();
+      if (rows_dirty || revision != seen_revision)
+      {
+        rows_dirty = false;
+        seen_revision = revision;
+        update_rows();
+      }
+      update_logos();
+      update_status();
+      update_detail();
       last_update = HAL_GetTick();
     }
 

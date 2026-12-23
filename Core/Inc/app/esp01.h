@@ -52,6 +52,10 @@ bool esp01_join(const char *ssid, const char *password);
  *  state maintained from the module's WIFI CONNECTED/DISCONNECTED URCs. */
 bool esp01_is_connected(void);
 
+/* Read whatever the module reported on its own (link lost, module restarted).
+ * Nothing else does while Ethernet carries the traffic. */
+void esp01_poll(void);
+
 /** Copy the cached station IP / gateway / netmask / MAC as dotted strings.
  *  Any pointer may be NULL. Values are refreshed on join and on reconnect. */
 void esp01_get_status(char *ip, size_t ip_size, char *gateway,

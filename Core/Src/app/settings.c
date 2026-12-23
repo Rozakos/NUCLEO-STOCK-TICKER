@@ -370,13 +370,14 @@ void settings_storage_load(void)
        * symbols can run past 150 characters and a short buffer would
        * silently split the line and corrupt the last entry. */
       char line[256];
+      /* An empty or damaged file must not hide the good copy in flash. */
       while (f_gets(line, sizeof(line), &file) != NULL)
       {
         char *newline = strpbrk(line, "\r\n");
         if (newline != NULL) *newline = '\0';
         if (strncmp(line, "symbols=", 8) == 0)
         {
-          settings_set_symbols_csv(line + 8);
+          loaded = settings_set_symbols_csv(line + 8);
         }
         else if (strncmp(line, "shares=", 7) == 0)
         {
@@ -396,8 +397,8 @@ void settings_storage_load(void)
         }
       }
       f_close(&file);
-      loaded = true;
-      printf("[settings] loaded from SD\r\n");
+      printf(loaded ? "[settings] loaded from SD\r\n"
+                    : "[settings] SD config unusable\r\n");
     }
     else
     {

@@ -63,6 +63,7 @@ typedef struct
 static link_state_t links[ESP01_MAX_LINKS];
 
 static bool module_present;
+static bool module_configured;   /* false again after the module restarts */
 static bool wifi_connected;
 static bool wifi_has_ip;
 
@@ -177,6 +178,16 @@ static void handle_urc(const char *line)
   if (strcmp(line, "WIFI GOT IP") == 0)
   {
     wifi_has_ip = true;
+    return;
+  }
+  if (strcmp(line, "ready") == 0)
+  {
+    /* The module restarted by itself (3V3 dips during transmit do that). It
+     * forgot CIPMUX, passive receive and the network; esp01_join() redoes it. */
+    module_configured = false;
+    wifi_connected = false;
+    wifi_has_ip = false;
+    for (int id = 0; id < ESP01_MAX_LINKS; ++id) links[id].open = false;
     return;
   }
   if (strcmp(line, "WIFI DISCONNECT") == 0)
@@ -327,6 +338,35 @@ static int at_command_pref(const char *preferred, const char *fallback,
   return at_command(fallback, timeout_ms, NULL, 0);
 }
 
+static bool configure_module(void)
+{
+  at_command("ATE0", 1000U, NULL, 0);          /* stop echoing our commands */
+
+  if (at_command_pref("AT+CWMODE_CUR=1", "AT+CWMODE=1", 2000U) != 0)
+  {
+    printf("[esp] station mode refused\r\n");
+    return false;
+  }
+
+  if (at_command("AT+CIPMUX=1", 2000U, NULL, 0) != 0)
+  {
+    printf("[esp] AT+CIPMUX=1 refused\r\n");
+    return false;
+  }
+
+  /* Non-negotiable: see the passive-mode note at the top of this file. */
+  if (at_command("AT+CIPRECVMODE=1", 2000U, NULL, 0) != 0)
+  {
+    printf("[esp] AT+CIPRECVMODE unsupported - this AT firmware is too old.\r\n");
+    printf("[esp] Without passive receive the UART overruns on large "
+           "responses; WiFi disabled. Flash ESP8266 AT >= 1.7.\r\n");
+    return false;
+  }
+
+  module_configured = true;
+  return true;
+}
+
 bool esp01_init(void)
 {
   if (at_lock == NULL)
@@ -364,29 +404,9 @@ bool esp01_init(void)
     return false;
   }
 
-  at_command("ATE0", 1000U, NULL, 0);          /* stop echoing our commands */
   log_firmware();
-
-  if (at_command_pref("AT+CWMODE_CUR=1", "AT+CWMODE=1", 2000U) != 0)
+  if (!configure_module())
   {
-    printf("[esp] station mode refused\r\n");
-    unlock();
-    return false;
-  }
-
-  if (at_command("AT+CIPMUX=1", 2000U, NULL, 0) != 0)
-  {
-    printf("[esp] AT+CIPMUX=1 refused\r\n");
-    unlock();
-    return false;
-  }
-
-  /* Non-negotiable: see the passive-mode note at the top of this file. */
-  if (at_command("AT+CIPRECVMODE=1", 2000U, NULL, 0) != 0)
-  {
-    printf("[esp] AT+CIPRECVMODE unsupported - this AT firmware is too old.\r\n");
-    printf("[esp] Without passive receive the UART overruns on large "
-           "responses; WiFi disabled. Flash ESP8266 AT >= 1.7.\r\n");
     unlock();
     return false;
   }
@@ -494,6 +514,12 @@ bool esp01_join(const char *ssid, const char *password)
 
   lock();
 
+  if (!module_configured && !configure_module())
+  {
+    unlock();
+    return false;
+  }
+
   char command[160];
   snprintf(command, sizeof(command), "AT+CWJAP_CUR=\"%s\",\"%s\"", ssid,
            password);
@@ -543,6 +569,14 @@ bool esp01_is_connected(void)
   return module_present && wifi_connected && wifi_has_ip;
 }
 
+void esp01_poll(void)
+{
+  if (!module_present) return;
+  lock();
+  pump_urcs();
+  unlock();
+}
+
 void esp01_get_status(char *ip, size_t ip_size, char *gateway,
                       size_t gateway_size, char *netmask, size_t netmask_size,
                       char *mac, size_t mac_size)
@@ -575,7 +609,8 @@ int esp01_connect(const char *host, uint16_t port)
     snprintf(command, sizeof(command), "AT+CIPSTART=%d,\"TCP\",\"%s\",%u", id,
              host, (unsigned)port);
     /* Generous: covers DNS resolution plus the TCP handshake. */
-    if (at_command(command, 15000U, NULL, 0) == 0)
+    char reply[LINE_MAX];
+    if (at_command(command, 15000U, reply, sizeof(reply)) == 0)
     {
       links[id].open = true;
       unlock();
@@ -584,7 +619,10 @@ int esp01_connect(const char *host, uint16_t port)
 
     links[id].role = LINK_FREE;
     /* "ALREADY CONNECTED" means the module handed this id to an inbound
-     * client between our pump and the CIPSTART - try the next slot. */
+     * client between our pump and the CIPSTART - try the next slot. Any
+     * other failure would repeat on every slot, 15 s each with the channel
+     * locked. */
+    if (strstr(reply, "ALREADY CONNECT") == NULL) break;
   }
 
   unlock();

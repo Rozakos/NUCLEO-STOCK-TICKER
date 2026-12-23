@@ -136,6 +136,20 @@
 #define MEMP_NUM_NETCONN        8
 #undef  MEMP_NUM_TCP_PCB
 #define MEMP_NUM_TCP_PCB        8
+
+/* Give up on a connect after ~45 s (3+6+12+24). The default of 6 retries
+ * waits over three minutes for a dead route, which with the DNS lookup and a
+ * retry on top is longer than the NET watchdog allows (240 s). */
+#define TCP_SYNMAXRTX           3
+/* Socket timeouts are OFF by default in LwIP and CubeMX does not list them.
+ * Until 2026-12-23 every setsockopt(SO_RCVTIMEO) in net_link.c was refused, so
+ * on Ethernet recv() waited forever for a silent server (NET watchdog resets)
+ * and accept() never returned without a visitor, which also held back the
+ * delayed settings save. */
+#define LWIP_SO_RCVTIMEO        1
+/* Without this, setsockopt(SO_SNDTIMEO) is refused and a browser that vanishes
+ * mid-page holds the web task until TCP gives up, minutes later. */
+#define LWIP_SO_SNDTIMEO        1
 /* USER CODE END 1 */
 
 #ifdef __cplusplus
